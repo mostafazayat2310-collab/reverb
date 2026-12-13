@@ -4,8 +4,8 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Jon Dattorro (1997) Studio Plate/Hall Reverb.
- * 4-stage cascaded input all-pass diffusers + modulated figure-8 stereo tank.
+ * Jon Dattorro (1997) Studio Plate/Hall Reverb — Tuned for Deep, Warm Mosque/Studio Depth.
+ * 4-stage cascaded input all-pass diffusers + modulated figure-8 stereo tank with warm damping.
  */
 class DattorroReverb(private val sampleRate: Int = 44100) {
 
@@ -49,7 +49,7 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
     private fun scale(samplesAt29761: Int): Int =
         maxOf(4, (samplesAt29761 * sampleRate / 29761.0).toInt())
 
-    private val preDelay = DelayLine((sampleRate * 0.06).toInt())
+    private val preDelay = DelayLine((sampleRate * 0.08).toInt())
     private val inDiff1 = AllPass(scale(142), 0.75f)
     private val inDiff2 = AllPass(scale(107), 0.75f)
     private val inDiff3 = AllPass(scale(379), 0.625f)
@@ -81,18 +81,19 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
     }
 
     fun process(input: Float, decay: Float, damping: Float, preDelayMs: Float): Pair<Float, Float> {
-        val pdSamples = ((preDelayMs / 1000f) * sampleRate).toInt().coerceIn(4, (sampleRate * 0.055f).toInt())
+        val pdSamples = ((preDelayMs / 1000f) * sampleRate).toInt().coerceIn(4, (sampleRate * 0.075f).toInt())
         preDelay.writeAndRead(input)
         val pdOut = preDelay.tap(pdSamples)
 
-        lpIn += 0.62f * (pdOut - lpIn)
+        // Warm input smoothing (~4.5 kHz) so sibilance never enters the reverb tail
+        lpIn += 0.45f * (pdOut - lpIn)
 
         var x = inDiff1.process(lpIn)
         x = inDiff2.process(x)
         x = inDiff3.process(x)
         x = inDiff4.process(x)
 
-        lfoPhase += 2.0 * PI * 0.85 / sampleRate
+        lfoPhase += 2.0 * PI * 0.70 / sampleRate
         if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
         val mod = sin(lfoPhase).toFloat()
 
@@ -127,6 +128,7 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
             tankDelayB2.tap(scale(335))
         )
 
-        return Pair(outL * 0.35f, outR * 0.35f)
+        // Rich, full studio reverb level
+        return Pair(outL * 0.56f, outR * 0.56f)
     }
 }
