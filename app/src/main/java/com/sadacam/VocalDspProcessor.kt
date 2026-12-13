@@ -3,16 +3,15 @@ package com.sadacam
 import kotlin.math.*
 
 /**
- * Real-time studio vocal chain:
- * HPF (100 Hz) -> Noise Gate -> 3-Band Vocal EQ -> De-Esser (5.5-10 kHz)
- * -> Compressor (3.5:1) -> Stereo Hall Reverb (Low-cut 200 Hz + Pre-delay) -> Limiter (-1 dBFS)
+ * Real-time studio vocal chain tuned for mobile microphones:
+ * HPF (110 Hz) -> LPF (9.5 kHz hiss cut) -> Hysteresis Noise Gate (-32 dBFS)
+ * -> 3-Band Vocal EQ -> De-Esser -> Compressor -> Stereo Hall Reverb -> Limiter (-1 dBFS)
  */
 class VocalDspProcessor(private val sampleRate: Int = 44100) {
 
     @Volatile
     var mode: AudioMode = AudioMode.NASHEED
 
-    // --- Biquad Filter ---
     private class Biquad {
         private var b0 = 1.0
         private var b1 = 0.0
@@ -35,6 +34,18 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
             b0 = ((1.0 + cosW) / 2.0) / a0
             b1 = (-(1.0 + cosW)) / a0
             b2 = ((1.0 + cosW) / 2.0) / a0
+            a1 = (-2.0 * cosW) / a0
+            a2 = (1.0 - alpha) / a0
+        }
+
+        fun setLowPass(sr: Int, freq: Double, q: Double = 0.7071) {
+            val w0 = 2.0 * PI * freq / sr
+            val cosW = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val a0 = 1.0 + alpha
+            b0 = ((1.0 - cosW) / 2.0) / a0
+            b1 = (1.0 - cosW) / a0
+            b2 = ((1.0 - cosW) / 2.0) / a0
             a1 = (-2.0 * cosW) / a0
             a2 = (1.0 - alpha) / a0
         }
@@ -72,7 +83,6 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         }
     }
 
-    // --- Comb & AllPass for Stereo Hall Reverb ---
     private class CombFilter(size: Int) {
         private val buf = FloatArray(size)
         private var idx = 0
@@ -113,8 +123,8 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         }
     }
 
-    // Filters
-    private val hpf100 = Biquad()
+    private val hpf110 = Biquad()
+    private val lpfHiss = Biquad()
     private val eqWarmth = Biquad()
     private val eqPresence = Biquad()
     private val eqAirTame = Biquad()
@@ -122,17 +132,15 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
     private val reverbLowCutL = Biquad()
     private val reverbLowCutR = Biquad()
 
-    // Dynamics state
     private var gateEnv = 0.0
-    private var gateGain = 1.0
+    private var gateGain = 0.03
+    private var gateOpen = false
     private var deEssEnv = 0.0
     private var compEnv = 0.0
 
-    // Pre-delay buffer (up to 60ms)
     private val preDelayBuf = FloatArray((sampleRate * 0.06).toInt())
     private var preDelayIdx = 0
 
-    // Stereo Reverb network (Freeverb-inspired tuned lengths for 44.1kHz)
     private val combL = arrayOf(
         CombFilter((1116 * sampleRate / 44100.0).toInt()),
         CombFilter((1188 * sampleRate / 44100.0).toInt()),
@@ -155,17 +163,19 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
     )
 
     init {
-        hpf100.setHighPass(sampleRate, 100.0, 0.7071)
-        eqWarmth.setPeaking(sampleRate, 280.0, 0.9, 2.5)
-        eqPresence.setPeaking(sampleRate, 2800.0, 1.2, 3.0)
-        eqAirTame.setPeaking(sampleRate, 7500.0, 1.0, -2.0)
-        deEssBand.setBandPass(sampleRate, 7000.0, 1.4)
-        reverbLowCutL.setHighPass(sampleRate, 200.0, 0.7071)
-        reverbLowCutR.setHighPass(sampleRate, 200.0, 0.7071)
+        hpf110.setHighPass(sampleRate, 110.0, 0.7071)
+        lpfHiss.setLowPass(sampleRate, 9500.0, 0.7071)
+        eqWarmth.setPeaking(sampleRate, 260.0, 0.9, 2.0)
+        eqPresence.setPeaking(sampleRate, 2800.0, 1.2, 2.2)
+        eqAirTame.setPeaking(sampleRate, 7000.0, 1.0, -2.5)
+        deEssBand.setBandPass(sampleRate, 6800.0, 1.4)
+        reverbLowCutL.setHighPass(sampleRate, 220.0, 0.7071)
+        reverbLowCutR.setHighPass(sampleRate, 220.0, 0.7071)
     }
 
     fun reset() {
-        hpf100.reset()
+        hpf110.reset()
+        lpfHiss.reset()
         eqWarmth.reset()
         eqPresence.reset()
         eqAirTame.reset()
@@ -179,16 +189,12 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         allPassL.forEach { it.reset() }
         allPassR.forEach { it.reset() }
         gateEnv = 0.0
-        gateGain = 1.0
+        gateGain = 0.03
+        gateOpen = false
         deEssEnv = 0.0
         compEnv = 0.0
     }
 
-    /**
-     * Processes mono 16-bit PCM input [monoIn] (count = [frames]) and writes
-     * interleaved stereo 16-bit PCM into [stereoOut] (size >= frames * 2).
-     * Returns peak RMS level (0f..1f) for UI meter.
-     */
     fun processBuffer(monoIn: ShortArray, frames: Int, stereoOut: ShortArray): Float {
         val currentMode = mode
         if (currentMode == AudioMode.RAW) {
@@ -204,27 +210,28 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         }
 
         val isNasheed = (currentMode == AudioMode.NASHEED)
-        val reverbFeedback = if (isNasheed) 0.855f else 0.79f
-        val reverbDamp = if (isNasheed) 0.36f else 0.42f
+        val reverbFeedback = if (isNasheed) 0.85f else 0.78f
+        val reverbDamp = if (isNasheed) 0.38f else 0.45f
         val wetMix = if (isNasheed) 0.24f else 0.16f
         val dryMix = 0.92f
-        val preDelaySamples = ((if (isNasheed) 0.032 else 0.022) * sampleRate).toInt()
+        val preDelaySamples = ((if (isNasheed) 0.030 else 0.020) * sampleRate).toInt()
             .coerceIn(1, preDelayBuf.size - 1)
 
-        // Gate constants
-        val gateThresh = 0.0040 // ~ -48 dBFS
-        val gateAtt = exp(-1.0 / (0.004 * sampleRate))
-        val gateRel = exp(-1.0 / (0.180 * sampleRate))
+        // Hysteresis Noise Gate tuned for mobile mics (-31 dBFS open / -36 dBFS close)
+        val gateOpenThresh = 0.028
+        val gateCloseThresh = 0.016
+        val gateAtt = exp(-1.0 / (0.003 * sampleRate))
+        val gateRel = exp(-1.0 / (0.140 * sampleRate))
 
-        // De-Esser constants
-        val deEssThresh = 0.045
+        // De-Esser
+        val deEssThresh = 0.042
         val deEssAtt = exp(-1.0 / (0.002 * sampleRate))
         val deEssRel = exp(-1.0 / (0.040 * sampleRate))
 
-        // Compressor constants
-        val compThresh = 0.125 // ~ -18 dBFS
-        val compRatio = 3.5
-        val compMakeup = 1.75 // ~ +4.8 dB
+        // Compressor
+        val compThresh = 0.155
+        val compRatio = 3.0
+        val compMakeup = 1.45
         val compAtt = exp(-1.0 / (0.008 * sampleRate))
         val compRel = exp(-1.0 / (0.110 * sampleRate))
 
@@ -233,15 +240,21 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         for (i in 0 until frames) {
             var x = monoIn[i] / 32768.0
 
-            // 1. High-Pass Filter (100 Hz)
-            x = hpf100.process(x)
+            // 1. High-Pass (110 Hz) + High-Frequency Hiss Cut (9.5 kHz)
+            x = hpf110.process(x)
+            x = lpfHiss.process(x)
 
-            // 2. Smooth Noise Gate
+            // 2. Hysteresis Noise Gate (silences room noise between phrases)
             val absX = abs(x)
             gateEnv = if (absX > gateEnv) gateAtt * gateEnv + (1.0 - gateAtt) * absX
             else gateRel * gateEnv + (1.0 - gateRel) * absX
-            val targetGate = if (gateEnv < gateThresh) 0.08 else 1.0
-            gateGain = 0.995 * gateGain + 0.005 * targetGate
+
+            if (gateOpen && gateEnv < gateCloseThresh) gateOpen = false
+            else if (!gateOpen && gateEnv > gateOpenThresh) gateOpen = true
+
+            val targetGate = if (gateOpen) 1.0 else 0.03
+            val smoothCoeff = if (gateOpen) 0.985 else 0.997
+            gateGain = smoothCoeff * gateGain + (1.0 - smoothCoeff) * targetGate
             x *= gateGain
 
             // 3. Studio Vocal EQ
@@ -249,7 +262,7 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
             x = eqPresence.process(x)
             x = eqAirTame.process(x)
 
-            // 4. De-Esser (attenuate harsh sibilance)
+            // 4. De-Esser
             val sibilant = deEssBand.process(x)
             val absSib = abs(sibilant)
             deEssEnv = if (absSib > deEssEnv) deEssAtt * deEssEnv + (1.0 - deEssAtt) * absSib
@@ -287,11 +300,9 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
                 revR = allPassR[a].process(revR)
             }
 
-            // Low-cut reverb at 200 Hz to keep voice clean
             revL = reverbLowCutL.process(revL.toDouble()).toFloat()
             revR = reverbLowCutR.process(revR.toDouble()).toFloat()
 
-            // Mix dry (center) + stereo reverb
             val outL = softLimit(dry * dryMix + revL * wetMix)
             val outR = softLimit(dry * dryMix + revR * wetMix)
 
@@ -304,7 +315,6 @@ class VocalDspProcessor(private val sampleRate: Int = 44100) {
         return sqrt(sumSq / max(1, frames)).toFloat().coerceIn(0f, 1f)
     }
 
-    // Soft-knee Brickwall Limiter capped around -1.0 dBFS (0.891)
     private fun softLimit(x: Float): Float {
         val ceiling = 0.891f
         val ax = abs(x)

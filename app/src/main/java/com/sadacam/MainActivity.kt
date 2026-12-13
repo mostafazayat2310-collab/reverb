@@ -15,6 +15,7 @@ import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -33,6 +34,8 @@ class MainActivity : AppCompatActivity() {
 
     private var glPipeline: GlPipeline? = null
     private var cameraSurfaceTexture: SurfaceTexture? = null
+    private var previewWidth = 1080
+    private var previewHeight = 1920
     private val dsp = VocalDspProcessor(44100)
     private var recorder: StudioRecorder? = null
     private var isRecording = false
@@ -73,7 +76,6 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
 
-        // Top Bar: Timer + Cinema Filter + Switch Camera
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -110,7 +112,6 @@ class MainActivity : AppCompatActivity() {
             Gravity.TOP
         ))
 
-        // Bottom Controls: Audio Modes + Mic Meter + Record Button
         val bottomBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -136,7 +137,6 @@ class MainActivity : AppCompatActivity() {
         }
         bottomBox.addView(modeRow)
 
-        // Live audio level meter
         val meterTrack = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#33FFFFFF"))
             layoutParams = LinearLayout.LayoutParams(360, 8).apply {
@@ -150,7 +150,6 @@ class MainActivity : AppCompatActivity() {
         meterTrack.addView(meterBar)
         bottomBox.addView(meterTrack)
 
-        // Record Button
         recordBtn = View(this).apply {
             val size = 170
             layoutParams = LinearLayout.LayoutParams(size, size)
@@ -230,8 +229,10 @@ class MainActivity : AppCompatActivity() {
         } else {
             isRecording = false
             cameraHandler?.post { glPipeline?.setEncoderSurface(null) }
-            recorder?.stop()
-            recorder = null
+            Thread {
+                recorder?.stop()
+                recorder = null
+            }.start()
             timerText.text = "00:00"
             (recordBtn.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.OVAL
@@ -243,67 +244,111 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupTextureListener() {
+        if (textureView.isAvailable) {
+            startPipelineAndCamera(textureView.surfaceTexture!!, textureView.width, textureView.height)
+            return
+        }
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-                startCameraThread()
-                cameraHandler?.post {
-                    glPipeline = GlPipeline(Surface(surface))
-                    cameraSurfaceTexture = SurfaceTexture(glPipeline!!.getOesTextureId()).apply {
-                        setDefaultBufferSize(1920, 1080)
-                        setOnFrameAvailableListener({ st ->
-                            glPipeline?.drawFrame(st, w, h, 1080, 1920)
-                        }, cameraHandler)
-                    }
-                    openCamera()
-                }
+                startPipelineAndCamera(surface, w, h)
             }
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) {
+                previewWidth = w
+                previewHeight = h
+            }
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
             override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
         }
     }
 
-    private fun startCameraThread() {
-        cameraThread = HandlerThread("SadaCamThread").apply { start() }
-        cameraHandler = Handler(cameraThread!!.looper)
+    private fun startPipelineAndCamera(surface: SurfaceTexture, w: Int, h: Int) {
+        previewWidth = w
+        previewHeight = h
+        if (cameraThread == null) {
+            cameraThread = HandlerThread("SadaCamThread").apply { start() }
+            cameraHandler = Handler(cameraThread!!.looper)
+        }
+        cameraHandler?.post {
+            if (glPipeline == null) {
+                glPipeline = GlPipeline(Surface(surface))
+                cameraSurfaceTexture = SurfaceTexture(glPipeline!!.getOesTextureId()).apply {
+                    setOnFrameAvailableListener({ st ->
+                        glPipeline?.drawFrame(st, previewWidth, previewHeight, 1080, 1920)
+                    }, cameraHandler)
+                }
+            }
+            openCamera()
+        }
+    }
+
+    private fun chooseBestSize(mgr: CameraManager, camId: String): Size {
+        val chars = mgr.getCameraCharacteristics(camId)
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: return Size(1280, 720)
+        return sizes
+            .filter { it.width <= 1920 && it.height <= 1080 }
+            .minByOrNull { abs((it.width.toFloat() / it.height) - (16f / 9f)) * 1000f - it.width }
+            ?: sizes.first()
     }
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
-        val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val targetFacing = if (isFrontCamera) CameraCharacteristics.LENS_FACING_FRONT
-        else CameraCharacteristics.LENS_FACING_BACK
+        try {
+            val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (isFrontCamera) CameraCharacteristics.LENS_FACING_FRONT
+            else CameraCharacteristics.LENS_FACING_BACK
 
-        val camId = mgr.cameraIdList.firstOrNull { id ->
-            mgr.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
-        } ?: mgr.cameraIdList.first()
+            val camId = mgr.cameraIdList.firstOrNull { id ->
+                mgr.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } ?: mgr.cameraIdList.first()
 
-        mgr.openCamera(camId, object : CameraDevice.StateCallback() {
-            override fun onOpened(cam: CameraDevice) {
-                cameraDevice = cam
-                val st = cameraSurfaceTexture ?: return
-                val targetSurface = Surface(st)
-                cam.createCaptureSession(listOf(targetSurface), object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        captureSession = session
-                        val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                            addTarget(targetSurface)
-                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            val bestSize = chooseBestSize(mgr, camId)
+            cameraSurfaceTexture?.setDefaultBufferSize(bestSize.width, bestSize.height)
+
+            mgr.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(cam: CameraDevice) {
+                    cameraDevice = cam
+                    val st = cameraSurfaceTexture ?: return
+                    val targetSurface = Surface(st)
+                    cam.createCaptureSession(listOf(targetSurface), object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(session: CameraCaptureSession) {
+                            captureSession = session
+                            val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(targetSurface)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            }
+                            session.setRepeatingRequest(req.build(), null, cameraHandler)
                         }
-                        session.setRepeatingRequest(req.build(), null, cameraHandler)
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            uiHandler.post {
+                                Toast.makeText(this@MainActivity, "فشل تشغيل الكاميرا", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }, cameraHandler)
+                }
+                override fun onDisconnected(cam: CameraDevice) { cam.close() }
+                override fun onError(cam: CameraDevice, error: Int) {
+                    cam.close()
+                    uiHandler.post {
+                        Toast.makeText(this@MainActivity, "خطأ في الكاميرا: $error", Toast.LENGTH_SHORT).show()
                     }
-                    override fun onConfigureFailed(session: CameraCaptureSession) {}
-                }, cameraHandler)
+                }
+            }, cameraHandler)
+        } catch (e: Exception) {
+            uiHandler.post {
+                Toast.makeText(this, "تعذر فتح الكاميرا: ${e.message}", Toast.LENGTH_LONG).show()
             }
-            override fun onDisconnected(cam: CameraDevice) { cam.close() }
-            override fun onError(cam: CameraDevice, error: Int) { cam.close() }
-        }, cameraHandler)
+        }
     }
 
     private fun reopenCamera() {
-        captureSession?.close()
-        cameraDevice?.close()
-        cameraHandler?.post { openCamera() }
+        cameraHandler?.post {
+            try { captureSession?.close() } catch (_: Exception) {}
+            try { cameraDevice?.close() } catch (_: Exception) {}
+            captureSession = null
+            cameraDevice = null
+            openCamera()
+        }
     }
 
     private fun hasPermissions(): Boolean {
@@ -320,8 +365,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (isRecording) recorder?.stop()
-        captureSession?.close()
-        cameraDevice?.close()
+        try { captureSession?.close() } catch (_: Exception) {}
+        try { cameraDevice?.close() } catch (_: Exception) {}
         cameraHandler?.post { glPipeline?.release() }
         cameraThread?.quitSafely()
     }

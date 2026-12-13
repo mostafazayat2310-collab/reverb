@@ -8,9 +8,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * OpenGL ES 2.0 dual-surface pipeline:
- * Renders Camera2 SurfaceTexture with optional Cinematic GLSL shader
- * to both the live TextureView preview and MediaCodec encoder Surface.
+ * OpenGL ES 2.0 dual-surface pipeline with Cinematic GLSL shader.
  */
 class GlPipeline(private val previewSurface: Surface) {
 
@@ -66,6 +64,7 @@ class GlPipeline(private val previewSurface: Surface) {
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
             0x3142, 1, // EGL_RECORDABLE_ANDROID
             EGL14.EGL_NONE
@@ -110,20 +109,13 @@ class GlPipeline(private val previewSurface: Surface) {
                 vec3 col = tex.rgb;
 
                 if (uCinematic > 0.5) {
-                    // Filmic S-curve contrast
                     col = col * col * (3.0 - 2.0 * col);
-
-                    // Luminance for split-toning (Teal shadows, Warm golden highlights)
                     float lum = dot(col, vec3(0.299, 0.587, 0.114));
                     vec3 shadowTint = vec3(0.92, 1.00, 1.05);
                     vec3 highlightTint = vec3(1.06, 1.01, 0.93);
                     col *= mix(shadowTint, highlightTint, smoothstep(0.15, 0.85, lum));
-
-                    // Gentle saturation boost
                     float gray = dot(col, vec3(0.299, 0.587, 0.114));
                     col = mix(vec3(gray), col, 1.08);
-
-                    // Soft cinematic vignette
                     float dist = distance(vScreenCoord, vec2(0.5, 0.5));
                     float vig = smoothstep(0.85, 0.35, dist);
                     col *= mix(0.74, 1.0, vig);
@@ -151,8 +143,8 @@ class GlPipeline(private val previewSurface: Surface) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES11Ext.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES11Ext.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -176,23 +168,24 @@ class GlPipeline(private val previewSurface: Surface) {
     }
 
     fun drawFrame(surfaceTexture: SurfaceTexture, previewW: Int, previewH: Int, encW: Int, encH: Int) {
-        surfaceTexture.updateTexImage()
-        surfaceTexture.getTransformMatrix(texMatrix)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+        try {
+            EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            surfaceTexture.updateTexImage()
+            surfaceTexture.getTransformMatrix(texMatrix)
 
-        // Draw to Preview
-        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
-        GLES20.glViewport(0, 0, previewW, previewH)
-        renderQuad()
-        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-
-        // Draw to Encoder if recording
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
-            GLES20.glViewport(0, 0, encW, encH)
+            GLES20.glViewport(0, 0, previewW, previewH)
             renderQuad()
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, surfaceTexture.timestamp)
-            EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
-        }
+            EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+
+            if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+                GLES20.glViewport(0, 0, encW, encH)
+                renderQuad()
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, System.nanoTime())
+                EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun renderQuad() {
