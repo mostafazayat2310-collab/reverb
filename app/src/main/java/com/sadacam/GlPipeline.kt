@@ -7,9 +7,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
-/**
- * OpenGL ES 2.0 dual-surface pipeline with Cinematic GLSL shader.
- */
 class GlPipeline(private val previewSurface: Surface) {
 
     @Volatile
@@ -33,23 +30,12 @@ class GlPipeline(private val previewSurface: Surface) {
     private val texCoordBuf: FloatBuffer
 
     init {
-        val vertices = floatArrayOf(
-            -1f, -1f,
-             1f, -1f,
-            -1f,  1f,
-             1f,  1f
-        )
-        val texCoords = floatArrayOf(
-            0f, 0f,
-            1f, 0f,
-            0f, 1f,
-            1f, 1f
-        )
+        val vertices = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        val texCoords = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
         vertexBuf = ByteBuffer.allocateDirect(vertices.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().put(vertices).apply { position(0) }
         texCoordBuf = ByteBuffer.allocateDirect(texCoords.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().put(texCoords).apply { position(0) }
-
         initEgl()
         initGl()
     }
@@ -66,7 +52,7 @@ class GlPipeline(private val previewSurface: Surface) {
             EGL14.EGL_ALPHA_SIZE, 8,
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            0x3142, 1,
             EGL14.EGL_NONE
         )
         val configs = arrayOfNulls<EGLConfig>(1)
@@ -107,7 +93,6 @@ class GlPipeline(private val previewSurface: Surface) {
             void main() {
                 vec4 tex = texture2D(sTexture, vTexCoord);
                 vec3 col = tex.rgb;
-
                 if (uCinematic > 0.5) {
                     col = col * col * (3.0 - 2.0 * col);
                     float lum = dot(col, vec3(0.299, 0.587, 0.114));
@@ -120,7 +105,6 @@ class GlPipeline(private val previewSurface: Surface) {
                     float vig = smoothstep(0.85, 0.35, dist);
                     col *= mix(0.74, 1.0, vig);
                 }
-
                 gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
             }
         """.trimIndent()

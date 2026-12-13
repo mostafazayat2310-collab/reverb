@@ -14,10 +14,6 @@ import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Synchronized H.264 video + DSP-processed AAC audio recorder.
- * Uses hardware NoiseSuppressor + monotonic 0-based timestamps for both tracks.
- */
 class StudioRecorder(
     private val context: Context,
     private val dsp: VocalDspProcessor,
@@ -78,8 +74,10 @@ class StudioRecorder(
             AudioFormat.ENCODING_PCM_16BIT
         )
         val recBufSize = maxOf(minBuf, 4096)
+
+        // Use full-bandwidth MIC (not VOICE_COMMUNICATION phone-call filter)
         audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -204,7 +202,6 @@ class StudioRecorder(
             drainAudioOnce(codec, info)
         }
 
-        // Send EOS to audio encoder so MP4 audio track closes cleanly
         try {
             val inIdx = codec.dequeueInputBuffer(10_000)
             if (inIdx >= 0) {

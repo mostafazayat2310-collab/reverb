@@ -24,6 +24,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var meterBar: View
     private lateinit var recordBtn: View
     private lateinit var cinemaBtn: TextView
+    private lateinit var reverbLabel: TextView
+    private lateinit var reverbSeek: SeekBar
     private val modeButtons = mutableMapOf<AudioMode, TextView>()
 
     private var cameraThread: HandlerThread? = null
@@ -115,10 +117,11 @@ class MainActivity : AppCompatActivity() {
         val bottomBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(24, 16, 24, 56)
-            setBackgroundColor(Color.parseColor("#66000000"))
+            setPadding(28, 20, 28, 52)
+            setBackgroundColor(Color.parseColor("#880E0E0E"))
         }
 
+        // Audio Mode Pills
         val modeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -126,21 +129,59 @@ class MainActivity : AppCompatActivity() {
         AudioMode.values().forEach { mode ->
             val btn = createPill(mode.labelAr, mode == dsp.mode) {
                 dsp.mode = mode
+                dsp.reverbMix = mode.defaultReverb
+                reverbSeek.progress = (mode.defaultReverb * 100 / 0.65f).toInt().coerceIn(0, 100)
+                reverbLabel.text = "الصدى: ${reverbSeek.progress}%"
                 updateModePills()
             }
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(12, 0, 12, 16) }
+            ).apply { setMargins(12, 0, 12, 12) }
             modeRow.addView(btn, lp)
             modeButtons[mode] = btn
         }
         bottomBox.addView(modeRow)
 
+        // Reverb Mix Slider
+        val revRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(24, 4, 24, 14) }
+        }
+        reverbLabel = TextView(this).apply {
+            text = "الصدى: 52%"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(0, 0, 16, 0)
+        }
+        reverbSeek = SeekBar(this).apply {
+            max = 100
+            progress = (dsp.reverbMix * 100 / 0.65f).toInt().coerceIn(0, 100)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        dsp.reverbMix = (p / 100f) * 0.65f
+                    }
+                    reverbLabel.text = "الصدى: $p%"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        revRow.addView(reverbSeek)
+        revRow.addView(reverbLabel)
+        bottomBox.addView(revRow)
+
+        // Live Audio Level Meter
         val meterTrack = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#33FFFFFF"))
             layoutParams = LinearLayout.LayoutParams(360, 8).apply {
-                bottomMargin = 28
+                bottomMargin = 24
             }
         }
         meterBar = View(this).apply {
@@ -150,8 +191,9 @@ class MainActivity : AppCompatActivity() {
         meterTrack.addView(meterBar)
         bottomBox.addView(meterTrack)
 
+        // Record Button
         recordBtn = View(this).apply {
-            val size = 170
+            val size = 166
             layoutParams = LinearLayout.LayoutParams(size, size)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -174,7 +216,7 @@ class MainActivity : AppCompatActivity() {
     private fun createPill(label: String, active: Boolean, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             textSize = 14f
-            setPadding(36, 18, 36, 18)
+            setPadding(36, 16, 36, 16)
             stylePill(this, label, active)
             setOnClickListener { onClick() }
         }
