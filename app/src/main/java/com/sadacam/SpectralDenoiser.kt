@@ -3,10 +3,13 @@ package com.sadacam
 import kotlin.math.*
 
 /**
- * Real-time STFT Spectral Wiener Noise Reducer (512-pt Hann window, 50% overlap).
- * Learns room noise floor adaptively and suppresses hiss/hum even while speaking/singing.
+ * Dual-stage STFT Spectral Wiener Noise Reducer (512-pt Hann window, 50% overlap)
+ * with continuous minimum-statistics noise floor tracking.
  */
 class SpectralDenoiser(private val sampleRate: Int = 44100) {
+
+    @Volatile
+    var strength: Float = 0.80f // 0f..1f
 
     private val n = 512
     private val hop = 256
@@ -25,7 +28,8 @@ class SpectralDenoiser(private val sampleRate: Int = 44100) {
 
     private val fftRe = DoubleArray(n)
     private val fftIm = DoubleArray(n)
-    private val noisePow = DoubleArray(bins) { 1e-6 }
+    private val noisePow = DoubleArray(bins) { 1e-5 }
+    private val minPow = DoubleArray(bins) { 1e-5 }
     private val prevGain = DoubleArray(bins) { 1.0 }
     private var frameCount = 0
 
@@ -36,17 +40,18 @@ class SpectralDenoiser(private val sampleRate: Int = 44100) {
         inPos = 0
         outQueueRead = 0
         outQueueWrite = 0
-        noisePow.fill(1e-6)
+        noisePow.fill(1e-5)
+        minPow.fill(1e-5)
         prevGain.fill(1.0)
         frameCount = 0
     }
 
     fun processInPlace(buffer: FloatArray, count: Int) {
+        if (strength <= 0.01f) return
         for (i in 0 until count) {
             inRing[inPos++] = buffer[i]
             if (inPos == n) {
                 processFrame()
-                // Shift 50% overlap
                 System.arraycopy(inRing, hop, inRing, 0, hop)
                 inPos = hop
             }
@@ -71,27 +76,29 @@ class SpectralDenoiser(private val sampleRate: Int = 44100) {
         }
         fft(fftRe, fftIm, false)
 
-        val alphaSmooth = 0.96
-        val overSub = 1.65
-        val gainFloor = 0.08 // -22 dB floor to prevent musical noise
+        val overSub = 1.2 + strength * 1.8       // up to 3.0x over-subtraction
+        val gainFloor = 0.15 - strength * 0.13   // down to 0.02 (-34 dB)
 
         for (k in 0 until bins) {
             val re = fftRe[k]
             val im = fftIm[k]
             val magSq = re * re + im * im
 
-            // Adaptive minimum-tracking noise floor estimation
-            if (frameCount <= 18) {
+            if (frameCount <= 12) {
                 noisePow[k] = (noisePow[k] * (frameCount - 1) + magSq) / frameCount
-            } else if (magSq < noisePow[k] * 2.2) {
-                noisePow[k] = alphaSmooth * noisePow[k] + (1.0 - alphaSmooth) * magSq
+                minPow[k] = noisePow[k]
             } else {
-                noisePow[k] = min(noisePow[k] * 1.002, magSq)
+                // Continuous minimum-statistics tracking so it adapts even if user speaks immediately
+                minPow[k] = if (magSq < minPow[k]) {
+                    0.85 * minPow[k] + 0.15 * magSq
+                } else {
+                    minPow[k] * 1.003
+                }
+                noisePow[k] = 0.92 * noisePow[k] + 0.08 * minPow[k]
             }
 
             val snrPost = magSq / (noisePow[k] * overSub + 1e-12)
             var wienerGain = max(gainFloor, (snrPost - 1.0) / (snrPost + 1e-12))
-            // Smooth gain across time to avoid watery artifacts
             wienerGain = 0.55 * prevGain[k] + 0.45 * wienerGain
             prevGain[k] = wienerGain
 

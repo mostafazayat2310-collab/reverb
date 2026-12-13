@@ -7,10 +7,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
+/**
+ * Pro Studio OpenGL ES 2.0 Shader Pipeline:
+ * - 3 Studio Cinema LUTs (Warm Film, Studio Clean, Moody Night) + Natural
+ * - Real-time Edge-Preserving Skin Smoothing (Face Beauty)
+ * - Soft Filmic Vignette
+ */
 class GlPipeline(private val previewSurface: Surface) {
 
-    @Volatile
-    var cinematicEnabled: Boolean = true
+    @Volatile var lutMode: Int = CinemaLut.WARM_FILM.id
+    @Volatile var skinSmooth: Float = 0.35f // 0f..1f
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -21,7 +27,9 @@ class GlPipeline(private val previewSurface: Surface) {
     private var program = 0
     private var oesTextureId = 0
     private var uTexMatrixLoc = -1
-    private var uCinematicLoc = -1
+    private var uLutModeLoc = -1
+    private var uSkinSmoothLoc = -1
+    private var uTexelSizeLoc = -1
     private var aPosLoc = -1
     private var aTexLoc = -1
 
@@ -86,25 +94,61 @@ class GlPipeline(private val previewSurface: Surface) {
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             uniform samplerExternalOES sTexture;
-            uniform float uCinematic;
+            uniform float uLutMode;
+            uniform float uSkinSmooth;
+            uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
             varying vec2 vScreenCoord;
 
+            vec3 bilateralSmooth(vec3 center, vec2 uv) {
+                vec2 o1 = vec2(uTexelSize.x * 2.2, 0.0);
+                vec2 o2 = vec2(0.0, uTexelSize.y * 2.2);
+                vec3 s1 = texture2D(sTexture, uv + o1).rgb;
+                vec3 s2 = texture2D(sTexture, uv - o1).rgb;
+                vec3 s3 = texture2D(sTexture, uv + o2).rgb;
+                vec3 s4 = texture2D(sTexture, uv - o2).rgb;
+
+                float w1 = exp(-dot(s1 - center, s1 - center) * 38.0);
+                float w2 = exp(-dot(s2 - center, s2 - center) * 38.0);
+                float w3 = exp(-dot(s3 - center, s3 - center) * 38.0);
+                float w4 = exp(-dot(s4 - center, s4 - center) * 38.0);
+                float wSum = 1.0 + w1 + w2 + w3 + w4;
+                return (center + s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / wSum;
+            }
+
             void main() {
-                vec4 tex = texture2D(sTexture, vTexCoord);
-                vec3 col = tex.rgb;
-                if (uCinematic > 0.5) {
-                    col = col * col * (3.0 - 2.0 * col);
-                    float lum = dot(col, vec3(0.299, 0.587, 0.114));
-                    vec3 shadowTint = vec3(0.92, 1.00, 1.05);
-                    vec3 highlightTint = vec3(1.06, 1.01, 0.93);
-                    col *= mix(shadowTint, highlightTint, smoothstep(0.15, 0.85, lum));
-                    float gray = dot(col, vec3(0.299, 0.587, 0.114));
-                    col = mix(vec3(gray), col, 1.08);
-                    float dist = distance(vScreenCoord, vec2(0.5, 0.5));
-                    float vig = smoothstep(0.85, 0.35, dist);
-                    col *= mix(0.74, 1.0, vig);
+                vec3 col = texture2D(sTexture, vTexCoord).rgb;
+
+                if (uSkinSmooth > 0.02) {
+                    vec3 smoothed = bilateralSmooth(col, vTexCoord);
+                    col = mix(col, smoothed, uSkinSmooth * 0.75);
                 }
+
+                float lum = dot(col, vec3(0.299, 0.587, 0.114));
+                float dist = distance(vScreenCoord, vec2(0.5, 0.5));
+
+                if (uLutMode > 0.5 && uLutMode < 1.5) {
+                    // 1: Warm Film
+                    col = col * col * (3.0 - 2.0 * col);
+                    col *= mix(vec3(0.91, 1.00, 1.05), vec3(1.07, 1.01, 0.92), smoothstep(0.15, 0.85, lum));
+                    float g = dot(col, vec3(0.299, 0.587, 0.114));
+                    col = mix(vec3(g), col, 1.10);
+                    col *= mix(0.72, 1.0, smoothstep(0.88, 0.34, dist));
+                } else if (uLutMode >= 1.5 && uLutMode < 2.5) {
+                    // 2: Studio Clean
+                    col = mix(col, col * col * (3.0 - 2.0 * col), 0.45);
+                    col *= vec3(1.02, 1.01, 1.00);
+                    float g = dot(col, vec3(0.299, 0.587, 0.114));
+                    col = mix(vec3(g), col, 1.06);
+                    col *= mix(0.86, 1.0, smoothstep(0.92, 0.40, dist));
+                } else if (uLutMode >= 2.5) {
+                    // 3: Moody Night
+                    col = pow(col, vec3(1.08));
+                    col = col * col * (3.0 - 2.0 * col);
+                    col *= mix(vec3(0.88, 0.95, 1.06), vec3(1.08, 0.99, 0.88), smoothstep(0.2, 0.85, lum));
+                    col *= mix(0.62, 1.0, smoothstep(0.82, 0.30, dist));
+                }
+
                 gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
             }
         """.trimIndent()
@@ -119,7 +163,9 @@ class GlPipeline(private val previewSurface: Surface) {
         aPosLoc = GLES20.glGetAttribLocation(program, "aPosition")
         aTexLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
         uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix")
-        uCinematicLoc = GLES20.glGetUniformLocation(program, "uCinematic")
+        uLutModeLoc = GLES20.glGetUniformLocation(program, "uLutMode")
+        uSkinSmoothLoc = GLES20.glGetUniformLocation(program, "uSkinSmooth")
+        uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
 
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
@@ -159,20 +205,20 @@ class GlPipeline(private val previewSurface: Surface) {
             surfaceTexture.getTransformMatrix(texMatrix)
 
             GLES20.glViewport(0, 0, previewW, previewH)
-            renderQuad()
+            renderQuad(previewW, previewH)
             EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
             if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
                 GLES20.glViewport(0, 0, encW, encH)
-                renderQuad()
+                renderQuad(encW, encH)
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, System.nanoTime())
                 EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             }
         } catch (_: Exception) {}
     }
 
-    private fun renderQuad() {
+    private fun renderQuad(w: Int, h: Int) {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
@@ -181,7 +227,9 @@ class GlPipeline(private val previewSurface: Surface) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
 
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
-        GLES20.glUniform1f(uCinematicLoc, if (cinematicEnabled) 1f else 0f)
+        GLES20.glUniform1f(uLutModeLoc, lutMode.toFloat())
+        GLES20.glUniform1f(uSkinSmoothLoc, skinSmooth)
+        GLES20.glUniform2f(uTexelSizeLoc, 1f / maxOf(1, w), 1f / maxOf(1, h))
 
         GLES20.glEnableVertexAttribArray(aPosLoc)
         GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuf)

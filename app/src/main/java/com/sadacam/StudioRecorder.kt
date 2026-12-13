@@ -22,9 +22,12 @@ class StudioRecorder(
     private val onMeterUpdate: (Float) -> Unit,
     private val onSaved: (String) -> Unit
 ) {
+    @Volatile var monitorEnabled: Boolean = false
+
     private var videoEncoder: MediaCodec? = null
     private var audioEncoder: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var muxer: MediaMuxer? = null
 
@@ -43,11 +46,11 @@ class StudioRecorder(
     @SuppressLint("MissingPermission")
     fun start(): Surface {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        tempFile = File(context.cacheDir, "SadaCam_$ts.mp4")
+        tempFile = File(context.cacheDir, "SadaStudio_$ts.mp4")
 
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 12_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
@@ -60,7 +63,7 @@ class StudioRecorder(
         val sampleRate = 44100
         val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 2).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 256_000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
         }
         audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
@@ -73,15 +76,12 @@ class StudioRecorder(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        val recBufSize = maxOf(minBuf, 4096)
-
-        // Use full-bandwidth MIC (not VOICE_COMMUNICATION phone-call filter)
         audioRecord = AudioRecord(
             MediaRecorder.AudioSource.MIC,
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            recBufSize
+            maxOf(minBuf, 4096)
         )
 
         if (dsp.mode != AudioMode.RAW && NoiseSuppressor.isAvailable()) {
@@ -91,6 +91,29 @@ class StudioRecorder(
                 }
             } catch (_: Exception) {}
         }
+
+        val minOutBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minOutBuf, 4096))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build().apply { play() }
 
         muxer = MediaMuxer(tempFile!!.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         videoTrackIdx = -1
@@ -123,11 +146,10 @@ class StudioRecorder(
             var loops = 0
             while (loops < 60) {
                 loops++
-                val eos = drainVideoOnce(codec, info) { pts ->
-                    if (firstPtsUs < 0) firstPtsUs = pts
-                    pts - firstPtsUs
-                }
-                if (eos) break
+                if (drainVideoOnce(codec, info) { pts ->
+                        if (firstPtsUs < 0) firstPtsUs = pts
+                        pts - firstPtsUs
+                    }) break
             }
         } catch (_: Exception) {}
     }
@@ -184,6 +206,10 @@ class StudioRecorder(
             if (read > 0) {
                 val level = dsp.processBuffer(monoBuf, read, stereoBuf)
                 onMeterUpdate(level)
+
+                if (monitorEnabled) {
+                    audioTrack?.write(stereoBuf, 0, read * 2)
+                }
 
                 val inIdx = codec.dequeueInputBuffer(10_000)
                 if (inIdx >= 0) {
@@ -264,6 +290,7 @@ class StudioRecorder(
         } catch (_: InterruptedException) {}
 
         try { noiseSuppressor?.release() } catch (_: Exception) {}
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
         try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
         try { videoEncoder?.stop(); videoEncoder?.release() } catch (_: Exception) {}
         try { audioEncoder?.stop(); audioEncoder?.release() } catch (_: Exception) {}
@@ -281,7 +308,7 @@ class StudioRecorder(
             put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SadaCam")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/SadaStudio")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
         }

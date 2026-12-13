@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.SadaCam" parent="Theme.AppCompat.NoActionBar">
+    <style name="Theme.SadaCam" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowBackground">#000000</item>
         <item name="android:navigationBarColor">#000000</item>

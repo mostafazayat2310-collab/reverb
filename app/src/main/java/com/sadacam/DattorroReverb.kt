@@ -5,8 +5,7 @@ import kotlin.math.sin
 
 /**
  * Jon Dattorro (1997) Studio Plate/Hall Reverb.
- * Features pre-delay, 4-stage cascaded input all-pass diffusers (zero metallic ringing),
- * and a figure-8 modulated stereo tank with high-frequency damping.
+ * 4-stage cascaded input all-pass diffusers + modulated figure-8 stereo tank.
  */
 class DattorroReverb(private val sampleRate: Int = 44100) {
 
@@ -28,10 +27,7 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
             return buf[pos % buf.size]
         }
 
-        fun reset() {
-            buf.fill(0f)
-            idx = 0
-        }
+        fun reset() { buf.fill(0f); idx = 0 }
     }
 
     private class AllPass(size: Int, private val gain: Float) {
@@ -47,10 +43,7 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
             return delayed + gain * vn
         }
 
-        fun reset() {
-            buf.fill(0f)
-            idx = 0
-        }
+        fun reset() { buf.fill(0f); idx = 0 }
     }
 
     private fun scale(samplesAt29761: Int): Int =
@@ -62,13 +55,11 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
     private val inDiff3 = AllPass(scale(379), 0.625f)
     private val inDiff4 = AllPass(scale(277), 0.625f)
 
-    // Tank A (Left)
     private val tankDiffA1 = AllPass(scale(672), -0.70f)
     private val tankDelayA1 = DelayLine(scale(4453))
     private val tankDiffA2 = AllPass(scale(1800), 0.50f)
     private val tankDelayA2 = DelayLine(scale(3720))
 
-    // Tank B (Right)
     private val tankDiffB1 = AllPass(scale(908), -0.70f)
     private val tankDelayB1 = DelayLine(scale(4217))
     private val tankDiffB2 = AllPass(scale(2656), 0.50f)
@@ -94,21 +85,17 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
         preDelay.writeAndRead(input)
         val pdOut = preDelay.tap(pdSamples)
 
-        // Input bandwidth smoothing (~7.5 kHz)
-        lpIn += 0.65f * (pdOut - lpIn)
+        lpIn += 0.62f * (pdOut - lpIn)
 
-        // 4 cascaded diffusers -> silky smooth cloud, zero ringing
         var x = inDiff1.process(lpIn)
         x = inDiff2.process(x)
         x = inDiff3.process(x)
         x = inDiff4.process(x)
 
-        // Subtle LFO modulation to prevent metallic standing waves
         lfoPhase += 2.0 * PI * 0.85 / sampleRate
         if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
         val mod = sin(lfoPhase).toFloat()
 
-        // Tank A
         val inA = x + decay * tankOutB
         var a = tankDiffA1.process(inA)
         a = tankDelayA1.writeAndRead(a)
@@ -117,7 +104,6 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
         a = tankDiffA2.process(a)
         tankOutA = tankDelayA2.writeAndRead(a)
 
-        // Tank B
         val inB = x + decay * tankOutA
         var b = tankDiffB1.process(inB)
         b = tankDelayB1.writeAndRead(b)
@@ -126,7 +112,6 @@ class DattorroReverb(private val sampleRate: Int = 44100) {
         b = tankDiffB2.process(b)
         tankOutB = tankDelayB2.writeAndRead(b)
 
-        // Multi-tap stereo output (balanced & lush)
         val outL = 0.6f * (
             tankDelayB1.tap(scale(266) + (mod * 4).toInt()) +
             tankDelayB1.tap(scale(2974)) -
